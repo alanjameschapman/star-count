@@ -1,7 +1,8 @@
 """Count the bright points in a huge photo, on CPU cores or on the GPU.
 
     python stars.py lmc.jpg --cores 1    # one CPU core
-    python stars.py lmc.jpg --cores 4    # four CPU cores, one strip of the photo each
+    python stars.py lmc.jpg --cores 2    # two CPU cores, one strip of the photo each
+    python stars.py lmc.jpg --threads 4  # every thread the CPU's cores can run
     python stars.py lmc.jpg --gpu        # the GPU
 
 The counting code is identical for all three. Only the two imports change.
@@ -14,11 +15,35 @@ from multiprocessing import get_context
 import numpy
 from PIL import Image
 
-USE_GPU = "--gpu" in sys.argv
-CORES = int(sys.argv[sys.argv.index("--cores") + 1]) if "--cores" in sys.argv else 1
 
-if not 1 <= CORES <= os.cpu_count():
-    sys.exit(f"This machine has {os.cpu_count()} CPU cores, so --cores must be between 1 and {os.cpu_count()}.")
+
+def count_cpu_cores():
+    """Count the CPU's real cores. Linux lists each thread as its own CPU, so count unique cores."""
+    cores, chip = set(), "0"
+    try:
+        for line in open("/proc/cpuinfo"):
+            if line.startswith("physical id"):
+                chip = line.split(":")[1].strip()
+            elif line.startswith("core id"):
+                cores.add((chip, line.split(":")[1].strip()))
+    except OSError:
+        pass
+    return len(cores) or os.cpu_count()
+
+
+USE_GPU = "--gpu" in sys.argv
+CPU_CORES = count_cpu_cores()      # the powerful workers, e.g. 2
+CPU_THREADS = os.cpu_count()       # the threads those cores juggle between them, e.g. 4
+
+if "--threads" in sys.argv:
+    WORKERS, UNIT = int(sys.argv[sys.argv.index("--threads") + 1]), "thread"
+    if not 1 <= WORKERS <= CPU_THREADS:
+        sys.exit(f"This CPU runs {CPU_THREADS} threads, so --threads must be between 1 and {CPU_THREADS}.")
+else:
+    WORKERS, UNIT = (int(sys.argv[sys.argv.index("--cores") + 1]) if "--cores" in sys.argv else 1), "core"
+    if not 1 <= WORKERS <= CPU_CORES:
+        sys.exit(f"This CPU has {CPU_CORES} cores, so --cores must be between 1 and {CPU_CORES}. "
+                 f"Its cores juggle {CPU_THREADS} threads between them: try --threads {CPU_THREADS}.")
 
 if USE_GPU:
     import cupy as xp
@@ -89,12 +114,12 @@ if USE_GPU:
     seconds = time.perf_counter() - start
     print(f"GPU: {stars:,} bright points in {seconds:.1f} seconds")
 else:
-    # Cut the photo into one horizontal strip per core.
-    edges = numpy.linspace(0, height, CORES + 1).astype(int)
+    # Cut the photo into one horizontal strip per worker.
+    edges = numpy.linspace(0, height, WORKERS + 1).astype(int)
     strips = list(zip(edges[:-1], edges[1:]))
 
-    with get_context("fork").Pool(CORES) as workers:
+    with get_context("fork").Pool(WORKERS) as workers:
         start = time.perf_counter()
         stars = sum(workers.map(count_stars, strips))
         seconds = time.perf_counter() - start
-    print(f"{CORES} CPU core{'s' if CORES > 1 else ''}: {stars:,} bright points in {seconds:.1f} seconds")
+    print(f"{WORKERS} CPU {UNIT}{'s' if WORKERS > 1 else ''}: {stars:,} bright points in {seconds:.1f} seconds")
